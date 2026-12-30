@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/yuru-sha/gorogue/internal/game/actor"
@@ -103,6 +104,61 @@ func TestSaveManager_SaveAndLoad(t *testing.T) {
 	}
 	if loadedData.DungeonData.CurrentFloor != 1 {
 		t.Errorf("Expected CurrentFloor 1, got %d", loadedData.DungeonData.CurrentFloor)
+	}
+}
+
+func TestSaveManagerKeepsSameSecondBackups(t *testing.T) {
+	t.Setenv("LOG_DIRECTORY", t.TempDir())
+	if err := logger.Setup(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Cleanup)
+	sm := NewSaveManager()
+	sm.SetSaveFilePath(filepath.Join(t.TempDir(), "slot.sav"))
+	data := createTestSaveData(t)
+	synctest.Test(t, func(t *testing.T) {
+		for turn := 1; turn <= 6; turn++ {
+			data.GameInfo.TurnCount = turn
+			if err := sm.SaveGame(data); err != nil {
+				t.Fatal(err)
+			}
+			// A coarse filesystem can report the same modification time for every backup.
+			backups, err := sm.listBackupFiles()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range backups {
+				if err := os.Chtimes(path, time.Now(), time.Now()); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
+
+	backups, err := sm.listBackupFiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turns []int
+	for _, path := range backups {
+		saved, err := sm.readSaveData(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turns = append(turns, saved.GameInfo.TurnCount)
+	}
+	if !reflect.DeepEqual(turns, []int{5, 4, 3}) {
+		t.Fatalf("backed up turns = %v, want [5 4 3]", turns)
+	}
+	if err := sm.RepairSave(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := sm.LoadGame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.GameInfo.TurnCount != 5 {
+		t.Fatalf("repaired turn = %d, want 5", restored.GameInfo.TurnCount)
 	}
 }
 

@@ -5,11 +5,13 @@ package save
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -89,13 +91,11 @@ func (sm *SaveManager) SaveGame(saveData *SaveData) error {
 	// Update save data
 	saveData.SavedAt = time.Now()
 
-	// Generate file paths
 	saveFile := sm.getSaveFilePath()
-	backupFile := sm.getBackupFilePath()
 
 	// Create backup if enabled and file exists
 	if sm.backupEnabled && sm.FileExists() {
-		if err := sm.createBackup(saveFile, backupFile); err != nil {
+		if err := sm.createBackup(saveFile); err != nil {
 			logger.Warn("Failed to create backup",
 				"error", err,
 			)
@@ -372,9 +372,25 @@ func (sm *SaveManager) SetSaveFilePath(path string) {
 	sm.saveDir = filepath.Dir(sm.saveFilePath)
 }
 
-func (sm *SaveManager) getBackupFilePath() string {
-	timestamp := time.Now().Format("20060102_150405")
-	return filepath.Join(sm.saveDir, sm.backupPrefix()+timestamp+BackupExtension)
+func (sm *SaveManager) nextBackupPath() (string, error) {
+	entries, err := os.ReadDir(sm.saveDir)
+	if err != nil {
+		return "", err
+	}
+	prefix := sm.backupPrefix() + time.Now().Format("20060102_150405") + "_"
+	// Retention can remove lower numbers while saves are still arriving in the same second.
+	var next uint64
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok || entry.IsDir() || !strings.HasSuffix(suffix, BackupExtension) {
+			continue
+		}
+		if n, err := strconv.ParseUint(strings.TrimSuffix(suffix, BackupExtension), 10, 32); err == nil {
+			next = max(next, n+1)
+		}
+	}
+	name := fmt.Sprintf("%s%010d%s", prefix, next, BackupExtension)
+	return filepath.Join(sm.saveDir, name), nil
 }
 
 func (sm *SaveManager) backupPrefix() string {
@@ -409,8 +425,21 @@ func (sm *SaveManager) listBackupFiles() ([]string, error) {
 			matches = append(matches, filepath.Join(sm.saveDir, name))
 		}
 	}
-	return matches, nil
 
+	// A filesystem can give successive backups the same modification time.
+	sort.Slice(matches, func(i, j int) bool {
+		info1, err1 := os.Stat(matches[i])
+		info2, err2 := os.Stat(matches[j])
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		if info1.ModTime().Equal(info2.ModTime()) {
+			return matches[i] > matches[j]
+		}
+		return info1.ModTime().After(info2.ModTime())
+	})
+
+	return matches, nil
 }
 
 // writeSaveData writes save data to file
@@ -571,9 +600,27 @@ func (sm *SaveManager) checkVersionCompatibility(saveData *SaveData) error {
 	return nil
 }
 
-// createBackup creates a backup of the save file
-func (sm *SaveManager) createBackup(source, backup string) error {
-	return sm.copyFile(source, backup)
+func (sm *SaveManager) createBackup(source string) error {
+	file, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	path, err := sm.nextBackupPath()
+	if err != nil {
+		return err
+	}
+	backup, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(backup, file)
+	if err := errors.Join(copyErr, backup.Close()); err != nil {
+		_ = os.Remove(backup.Name())
+		return err
+	}
+	return nil
 }
 
 // copyFile copies a file from source to destination
@@ -600,16 +647,6 @@ func (sm *SaveManager) cleanupBackups() {
 	if err != nil {
 		return
 	}
-
-	// Sort by modification time (newest first)
-	sort.Slice(matches, func(i, j int) bool {
-		info1, err1 := os.Stat(matches[i])
-		info2, err2 := os.Stat(matches[j])
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		return info1.ModTime().After(info2.ModTime())
-	})
 
 	// Remove old backups
 	for i := sm.maxBackups; i < len(matches); i++ {
@@ -714,16 +751,6 @@ func (sm *SaveManager) RepairSave() error {
 	if err != nil || len(matches) == 0 {
 		return fmt.Errorf("no backup files found")
 	}
-
-	// Sort by modification time (newest first)
-	sort.Slice(matches, func(i, j int) bool {
-		info1, err1 := os.Stat(matches[i])
-		info2, err2 := os.Stat(matches[j])
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		return info1.ModTime().After(info2.ModTime())
-	})
 
 	// Validate the backup before replacing the current save.
 	mostRecentBackup := matches[0]
